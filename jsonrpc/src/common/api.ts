@@ -32,6 +32,8 @@ import {
 
 import RAL from './ral';
 
+export * from './negotiation';
+
 export {
 	RAL,
 	// Export from messages

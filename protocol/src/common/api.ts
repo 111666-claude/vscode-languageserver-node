@@ -13,6 +13,8 @@ export * from './protocol';
 
 export { ProtocolConnection, createProtocolConnection } from './connection';
 
+export * from './negotiation';
+
 export namespace LSPErrorCodes {
 	/**
 	* This is the start range of LSP reserved error codes.

@@ -21,6 +21,7 @@ import { Event, Emitter } from './events';
 import { CancellationTokenSource, CancellationToken, AbstractCancellationTokenSource } from './cancellation';
 import { MessageReader, DataCallback } from './messageReader';
 import { MessageWriter } from './messageWriter';
+import type { NotificationNegotiationGate, NotificationBlockedEvent, NotificationGateDecision } from './negotiation';
 
 interface CancelParams {
 	/**
@@ -492,13 +493,23 @@ export interface ConnectionOptions {
 	connectionStrategy?: ConnectionStrategy;
 	messageStrategy?: MessageStrategy;
 	maxParallelism?: number;
+	/**
+	 * Optional negotiation gate consulted before dispatching a notification to
+	 * a method specific handler. The gate treats protocol version, capabilities
+	 * and handler registration as one negotiation and may block notifications
+	 * whose method is outside the negotiated intersection. Blocked notifications
+	 * are still surfaced via {@link MessageConnection.onNotificationBlocked}
+	 * and the logger for diagnosis. When absent (the default) routing keeps the
+	 * historical behaviour.
+	 */
+	negotiation?: NotificationNegotiationGate;
 }
 
 export namespace ConnectionOptions {
 	export function is(value: any): value is ConnectionOptions {
 		const candidate: ConnectionOptions = value;
 		return candidate
-			&& (CancellationStrategy.is(candidate.cancellationStrategy) || ConnectionStrategy.is(candidate.connectionStrategy) || MessageStrategy.is(candidate.messageStrategy) || Is.number(candidate.maxParallelism));
+			&& (CancellationStrategy.is(candidate.cancellationStrategy) || ConnectionStrategy.is(candidate.connectionStrategy) || MessageStrategy.is(candidate.messageStrategy) || Is.number(candidate.maxParallelism) || candidate.negotiation !== undefined);
 	}
 }
 
@@ -558,6 +569,25 @@ export interface MessageConnection {
 	onNotification<P1, P2, P3, P4, P5, P6, P7, P8, P9>(type: NotificationType9<P1, P2, P3, P4, P5, P6, P7, P8, P9>, handler: NoInfer<NotificationHandler9<P1, P2, P3, P4, P5, P6, P7, P8, P9>>): Disposable;
 	onNotification(method: string, handler: GenericNotificationHandler): Disposable;
 	onNotification(handler: StarNotificationHandler): Disposable;
+
+	/**
+	 * Replaces the negotiation gate used before dispatching method specific
+	 * notification handlers. Pass `undefined` to restore unrestricted routing.
+	 * The gate can be installed after construction (e.g. once a negotiation
+	 * session object exists) and takes effect for subsequently received messages.
+	 */
+	setNotificationGate(gate: NotificationNegotiationGate | undefined): void;
+
+	/** Returns the currently installed negotiation gate, if any. */
+	getNotificationGate(): NotificationNegotiationGate | undefined;
+
+	/**
+	 * Fired when a notification with a registered method handler is blocked by
+	 * the negotiation gate because the method is outside the negotiated
+	 * protocol-version/capability/handler intersection. The notification is
+	 * not delivered to its handler; the event keeps the block diagnosable.
+	 */
+	onNotificationBlocked: Event<NotificationBlockedEvent>;
 
 	onUnhandledNotification: Event<NotificationMessage>;
 
@@ -634,7 +664,10 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 	const errorEmitter: Emitter<[Error, Message | undefined, number | undefined]> = new Emitter<[Error, Message, number]>();
 	const closeEmitter: Emitter<void> = new Emitter<void>();
 	const unhandledNotificationEmitter: Emitter<NotificationMessage> = new Emitter<NotificationMessage>();
+	const notificationBlockedEmitter: Emitter<NotificationBlockedEvent> = new Emitter<NotificationBlockedEvent>();
 	const unhandledProgressEmitter: Emitter<ProgressParams<any>> = new Emitter<ProgressParams<any>>();
+
+	let notificationGate: NotificationNegotiationGate | undefined = options?.negotiation;
 
 	const disposeEmitter: Emitter<void> = new Emitter<void>();
 	const cancellationStrategy = (options && options.cancellationStrategy) ? options.cancellationStrategy : CancellationStrategy.Message;
@@ -962,6 +995,27 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 			}
 		}
 		if (notificationHandler || starNotificationHandler) {
+			// Negotiation gate: a method specific handler only runs when the
+			// method's route is inside the committed protocol-version /
+			// capability / registration intersection. A blocked notification is
+			// kept diagnosable through onNotificationBlocked and the logger.
+			let gateDecision: NotificationGateDecision | undefined;
+			if (notificationHandler !== undefined && notificationGate !== undefined) {
+				gateDecision = notificationGate.evaluate(message, {
+					hasConcreteHandler: true,
+					hasStarHandler: starNotificationHandler !== undefined
+				});
+			}
+			if (gateDecision !== undefined && !gateDecision.allow) {
+				notificationBlockedEmitter.fire({
+					method: message.method,
+					message,
+					decision: gateDecision,
+					at: Date.now()
+				});
+				logger.warn(`Notification '${message.method}' was not routed through the negotiated path: ${gateDecision.message ?? gateDecision.reason}.`);
+				return;
+			}
 			try {
 				traceReceivedNotification(message);
 				if (notificationHandler) {
@@ -1536,6 +1590,13 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 		onError: errorEmitter.event,
 		onClose: closeEmitter.event,
 		onUnhandledNotification: unhandledNotificationEmitter.event,
+		onNotificationBlocked: notificationBlockedEmitter.event,
+		setNotificationGate: (gate: NotificationNegotiationGate | undefined): void => {
+			notificationGate = gate;
+		},
+		getNotificationGate: (): NotificationNegotiationGate | undefined => {
+			return notificationGate;
+		},
 		onDispose: disposeEmitter.event,
 		end: () => {
 			messageWriter.end();

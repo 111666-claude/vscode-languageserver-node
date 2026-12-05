@@ -25,7 +25,8 @@ import {
 	DocumentSymbolRequest, WorkspaceSymbolRequest, CodeActionRequest, CodeLensRequest, CodeLensResolveRequest, DocumentFormattingRequest, DocumentRangeFormattingRequest, DocumentRangesFormattingRequest,
 	DocumentOnTypeFormattingRequest, RenameRequest, PrepareRenameRequest, DocumentLinkRequest, DocumentLinkResolveRequest, DocumentColorRequest, ColorPresentationRequest,
 	FoldingRangeRequest, SelectionRangeRequest, ExecuteCommandRequest, InitializeRequest, ResponseError, RegistrationType, RequestType0, RequestType,
-	NotificationType0, NotificationType, CodeActionResolveRequest, RAL, WorkspaceSymbol, WorkspaceSymbolResolveRequest
+	NotificationType0, NotificationType, CodeActionResolveRequest, RAL, WorkspaceSymbol, WorkspaceSymbolResolveRequest, createLspNegotiation,
+	Event, NotificationNegotiationGate, NotificationBlockedEvent
 } from 'vscode-languageserver-protocol';
 
 import * as Is from './utils/is';
@@ -969,6 +970,29 @@ export interface _Connection<PConsole = _, PTracer = _, PTelemetry = _, PClient 
 	onNotification(handler: StarNotificationHandler): Disposable;
 
 	/**
+	 * Returns the negotiation gate consulted before dispatching method specific
+	 * notification handlers, if one is installed. The default server connection
+	 * installs an LSP route catalog gate; callers may supply their own through
+	 * `ConnectionOptions.negotiation` or replace it at runtime.
+	 */
+	getNotificationGate(): NotificationNegotiationGate | undefined;
+
+	/**
+	 * Replaces the negotiation gate. Pass `undefined` to restore unrestricted
+	 * routing. The swap takes effect for subsequently received notifications
+	 * and does not require a restart.
+	 */
+	setNotificationGate(gate: NotificationNegotiationGate | undefined): void;
+
+	/**
+	 * Fired when a notification with a registered handler is blocked by the
+	 * negotiation gate because its method is outside the negotiated
+	 * protocol-version / capability / handler intersection. The event keeps
+	 * blocked notifications diagnosable.
+	 */
+	onNotificationBlocked: Event<NotificationBlockedEvent>;
+
+	/**
 	 * Send a notification to the client.
 	 *
 	 * @param type The {@link NotificationType} describing the notification.
@@ -1476,6 +1500,16 @@ export function createConnection<PConsole = _, PTracer = _, PTelemetry = _, PCli
 	const logger = (factories && factories.console ? new (factories.console(RemoteConsoleImpl))() : new RemoteConsoleImpl()) as RemoteConsoleImpl & PConsole;
 	const connection = connectionFactory(logger);
 	logger.rawAttach(connection);
+	// Protocol version, capabilities and handler registration are one
+	// negotiation for every server connection. The LSP route catalog gate is
+	// installed unless the transport options already supplied a gate (for
+	// example a strict/custom negotiation registry). The snapshot is committed
+	// from the initialize request/result below; until then routing keeps the
+	// historical permissive behaviour.
+	const lspNegotiation = createLspNegotiation();
+	if (connection.getNotificationGate() === undefined) {
+		connection.setNotificationGate(lspNegotiation);
+	}
 	const tracer = (factories && factories.tracer ? new (factories.tracer(TracerImpl))() : new TracerImpl()) as TracerImpl & PTracer;
 	const telemetry = (factories && factories.telemetry ? new (factories.telemetry(TelemetryImpl))() : new TelemetryImpl()) as TelemetryImpl & PTelemetry;
 	const client = (factories && factories.client ? new (factories.client(RemoteClientImpl))() : new RemoteClientImpl()) as RemoteClientImpl & PClient;
@@ -1514,6 +1548,10 @@ export function createConnection<PConsole = _, PTracer = _, PTelemetry = _, PCli
 			return connection.sendNotification(method, param);
 		},
 		onNotification: (type: string | MessageSignature | StarNotificationHandler, handler?: GenericNotificationHandler): Disposable => (connection as any).onNotification(type, handler),
+
+		getNotificationGate: (): NotificationNegotiationGate | undefined => connection.getNotificationGate(),
+		setNotificationGate: (gate: NotificationNegotiationGate | undefined): void => connection.setNotificationGate(gate),
+		onNotificationBlocked: connection.onNotificationBlocked,
 
 		onProgress: connection.onProgress,
 		sendProgress: connection.sendProgress,
@@ -1690,6 +1728,9 @@ export function createConnection<PConsole = _, PTracer = _, PTelemetry = _, PCli
 				for (const remote of allRemotes) {
 					remote.fillServerCapabilities(capabilities);
 				}
+				// Commit the negotiated protocol version and the capability
+				// intersection so later notifications only route through admitted paths.
+				lspNegotiation.commitInitialize(params, result);
 				return result;
 			});
 		} else {
@@ -1697,6 +1738,7 @@ export function createConnection<PConsole = _, PTracer = _, PTelemetry = _, PCli
 			for (const remote of allRemotes) {
 				remote.fillServerCapabilities(result.capabilities);
 			}
+			lspNegotiation.commitInitialize(params, result);
 			return result;
 		}
 	});

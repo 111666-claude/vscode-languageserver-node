@@ -7,7 +7,8 @@ import {
 	Message, NotificationMessage, CancellationToken, RequestHandler0, RequestHandler, GenericRequestHandler,
 	NotificationHandler0, NotificationHandler, GenericNotificationHandler, ProgressType, Trace, Tracer, TraceOptions,
 	Disposable, Event, MessageReader, MessageWriter, Logger, ConnectionStrategy, ConnectionOptions, createMessageConnection,
-	RequestType0, RequestType, NotificationType0, NotificationType, RequestParam
+	RequestType0, RequestType, NotificationType0, NotificationType, RequestParam,
+	type NotificationNegotiationGate, type NotificationBlockedEvent
 } from 'vscode-jsonrpc';
 
 import {
@@ -202,6 +203,22 @@ export interface ProtocolConnection {
 	 * handled.
 	 */
 	onUnhandledNotification: Event<NotificationMessage>;
+
+	/**
+	 * An event emitter firing when a notification with a registered handler is
+	 * blocked by the installed negotiation gate (outside the negotiated
+	 * protocol-version / capability / handler intersection).
+	 */
+	onNotificationBlocked: Event<NotificationBlockedEvent>;
+
+	/**
+	 * Replaces the negotiation gate used before dispatching method specific
+	 * notification handlers.
+	 */
+	setNotificationGate(gate: NotificationNegotiationGate | undefined): void;
+
+	/** Returns the currently installed negotiation gate, if any. */
+	getNotificationGate(): NotificationNegotiationGate | undefined;
 
 	/**
 	 * An event emitter firing when the connection got disposed.
