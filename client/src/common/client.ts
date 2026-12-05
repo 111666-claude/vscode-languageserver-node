@@ -45,6 +45,12 @@ import * as p2c from './protocolConverter';
 
 import * as Is from './utils/is';
 import { Delayer, Semaphore } from './utils/async';
+import {
+	SessionPhase, SessionOperationOutcome, SessionFailureKind, classifySessionError,
+	type SessionRef, type SessionExitInfo, type SessionOperationResult, type RestartSessionOptions, type SessionChangeEvent
+} from './session';
+
+export * from './session';
 import { ProgressPart } from './progressPart';
 import {
 	DynamicFeature, ensure, FeatureClient, LSPCancellationError, TextDocumentSendFeature, RegistrationData, StaticFeature,
@@ -484,6 +490,47 @@ enum ClientState {
 	Stopped = 'stopped'
 }
 
+/**
+ * The generation-scoped state of one server process / connection.
+ *
+ * Every launch of a server creates exactly one `ClientSession` with a new
+ * monotonic `generation`. All asynchronous lifecycle callbacks (initialize,
+ * shutdown/exit, connection close/error, process exit) capture their session
+ * and only mutate client-wide state while that session is still the current
+ * one. This prevents an old initialize/shutdown/close interleaving with a
+ * restarted process from touching the new generation's capability state.
+ */
+class ClientSession implements SessionRef {
+
+	readonly generation: number;
+	readonly startedAt: number;
+	phase: SessionPhase = SessionPhase.Launching;
+	connection: Connection | undefined;
+	/** Exit information reported by a spawned server process (Node only). */
+	exitInfo: SessionExitInfo | undefined;
+	/** Process handle bound by a platform subclass (Node child process). */
+	process: object | undefined;
+	/** Capability snapshot produced by initialize; published only on commit. */
+	stagedCapabilities: (ServerCapabilities & ResolvedTextDocumentSyncCapabilities) | undefined;
+	/** Initialize result staged alongside the capabilities. */
+	stagedInitializeResult: InitializeResult | undefined;
+	/** Whether this session's snapshot is currently published on the client. */
+	committed = false;
+
+	constructor(generation: number) {
+		this.generation = generation;
+		this.startedAt = Date.now();
+	}
+
+	get ref(): SessionRef {
+		return { generation: this.generation, startedAt: this.startedAt };
+	}
+}
+
+interface RestartGate {
+	readonly promise: Promise<SessionOperationResult>;
+}
+
 export interface MessageTransports {
 	reader: MessageReader;
 	writer: MessageWriter;
@@ -644,6 +691,21 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 	private _onStart: Promise<void> | undefined;
 	private _onStop: Promise<void> | undefined;
 	private _connection: Connection | undefined;
+	/** Monotonic generation counter; incremented for every server launch. */
+	private _sessionGeneration = 0;
+	/** The session of the currently owned server process/connection. */
+	private _session: ClientSession | undefined;
+	/** The most recently launched session, retained after close retires `_session`. */
+	private _lastLaunchedSession: ClientSession | undefined;
+	/** All sessions of this client, keyed by generation (needed by stale callbacks). */
+	private readonly _sessions: Map<number, ClientSession> = new Map();
+	/** Process handles bound to sessions, so process exits attribute to a generation. */
+	private readonly _sessionProcesses = new Map<object, ClientSession>();
+	/** The session whose capability snapshot is currently published. */
+	private _publishedSession: ClientSession | undefined;
+	private readonly _sessionChangeEmitter: Emitter<SessionChangeEvent>;
+	/** The single in-flight {@link BaseLanguageClient.restartSession} operation. */
+	private _restartGate: RestartGate | undefined;
 	private _idleInterval: Disposable | undefined;
 	private readonly _ignoredRegistrations: Set<string>;
 	// private _idleStart: number | undefined;
@@ -665,7 +727,12 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 	private _disposeOutputChannel: boolean;
 	private _traceOutputChannel: LogOutputChannel | undefined;
 	private _traceLogLevel: LogLevel;
-	private _capabilities!: ServerCapabilities & ResolvedTextDocumentSyncCapabilities;
+	/**
+	 * The published server capabilities of the current committed session.
+	 * Undefined while no session has successfully initialized or after a
+	 * session was rolled back / stopped.
+	 */
+	private _capabilities: (ServerCapabilities & ResolvedTextDocumentSyncCapabilities) | undefined;
 
 	// undefined: allow lazy creation of the diagnostic collection.
 	// null: the diagnostic collection has been disposed and should not be
@@ -782,6 +849,7 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 		this._onStop = undefined;
 		this._telemetryEmitter = new Emitter<any>();
 		this._stateChangeEmitter = new Emitter<StateChangeEvent>();
+		this._sessionChangeEmitter = new Emitter<SessionChangeEvent>();
 		this._trace = Trace.Off;
 		this._tracer = {
 			log: (messageOrDataObject: string | any, data?: string) => {
@@ -847,6 +915,23 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 		return this._stateChangeEmitter.event;
 	}
 
+	/**
+	 * Event fired whenever a new server process/connection is bound to a session
+	 * generation or the current generation is retired.
+	 */
+	public get onDidChangeSession(): Event<SessionChangeEvent> {
+		return this._sessionChangeEmitter.event;
+	}
+
+	/**
+	 * The session generation of the currently owned server process/connection,
+	 * or `undefined` when the client has no active session (stopped/initial or
+	 * after a rolled-back failure).
+	 */
+	public get session(): SessionRef | undefined {
+		return this._session?.ref;
+	}
+
 	public get outputChannel(): LogOutputChannel {
 		if (!this._outputChannel) {
 			this._outputChannel = Window.createOutputChannel(this._clientOptions.outputChannelName ? this._clientOptions.outputChannelName : this._name, { log: true });
@@ -903,6 +988,17 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 
 	public get initializeResult(): InitializeResult | undefined {
 		return this._initializeResult;
+	}
+
+	/**
+	 * The server capabilities published by the current committed session.
+	 * Capabilities are published only after the session's `initialize`
+	 * succeeded; this is `undefined` while the client is starting, stopped, or
+	 * after a failed/crashed session was rolled back. A restart therefore never
+	 * exposes the previous process's capabilities through the new generation.
+	 */
+	public get capabilities(): (ServerCapabilities & ResolvedTextDocumentSyncCapabilities) | undefined {
+		return this._capabilities;
 	}
 
 	public sendRequest<R, PR, E, RO>(type: ProtocolRequestType0<R, PR, E, RO>, token?: CancellationToken): Promise<R>;
@@ -1335,7 +1431,12 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 
 		this.$state = ClientState.Starting;
 		try {
-			const connection = await this.createConnection();
+			// Bind this launch to a fresh session generation. All callbacks and
+			// the initialize/shutdown sequence below capture the session so a
+			// restart interleaving with the previous generation can't mutate
+			// the state of the new process.
+			const session = this.beginSession();
+			const connection = await this.createConnection(session);
 			connection.onNotification(LogMessageNotification.type, (message) => {
 				switch (message.type) {
 					case MessageType.Error:
@@ -1422,13 +1523,17 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 				}
 			});
 			connection.listen();
-			await this.initialize(connection);
+			await this.initialize(connection, session);
 			resolve();
 		} catch (error) {
 			// If the connection closed during the start, the close handling may already have
 			// moved the client on, for example to a restart. Only a current start fails it.
 			if (this._onStart === promise) {
 				this.$state = ClientState.StartFailed;
+				if (this._session !== undefined &&
+					(this._session.phase === SessionPhase.Launching || this._session.phase === SessionPhase.Initializing)) {
+					this._session.phase = SessionPhase.Failed;
+				}
 			}
 			this.error(`${this._name} client: couldn't create connection to server.`, error, 'force');
 			reject(error);
@@ -1446,7 +1551,7 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 		return [promise, resolve, reject];
 	}
 
-	private async initialize(connection: Connection): Promise<InitializeResult> {
+	private async initialize(connection: Connection, session: ClientSession): Promise<InitializeResult> {
 		this.refreshTrace(connection, false);
 		const initOption = this._clientOptions.initializationOptions;
 		// If the client is locked to a workspace folder use it. In this case the workspace folder
@@ -1474,7 +1579,7 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 			const part: ProgressPart = new ProgressPart(connection, token);
 			initParams.workDoneToken = token;
 			try {
-				const result = await this.doInitialize(connection, initParams);
+				const result = await this.doInitialize(connection, initParams, session);
 				part.done();
 				return result;
 			} catch (error) {
@@ -1482,19 +1587,118 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 				throw error;
 			}
 		} else {
-			return this.doInitialize(connection, initParams);
+			return this.doInitialize(connection, initParams, session);
 		}
 	}
 
-	private async doInitialize(connection: Connection, initParams: InitializeParams): Promise<InitializeResult> {
+	/**
+	 * Creates and registers a new session generation. The previously published
+	 * capability snapshot is unpublished immediately: capabilities of a retired
+	 * process must never be reused by the next generation. The new snapshot is
+	 * only published after its `initialize` succeeds (see
+	 * {@link commitSessionCapabilities}).
+	 */
+	private beginSession(): ClientSession {
+		const generation = ++this._sessionGeneration;
+		const session = new ClientSession(generation);
+		const oldSession = this._session;
+		this._session = session;
+		this._lastLaunchedSession = session;
+		this._sessions.set(generation, session);
+		this._publishedSession = undefined;
+		this._capabilities = undefined;
+		this._initializeResult = undefined;
+		this._sessionChangeEmitter.fire({ oldSession: oldSession?.ref, newSession: session.ref, phase: session.phase });
+		return session;
+	}
+
+	/**
+	 * Publishes the initialize result and resolved capabilities of a session
+	 * generation. This is the single publication point: it is called only after
+	 * the initialize response was received and validated for the current
+	 * generation.
+	 */
+	private commitSessionCapabilities(session: ClientSession, result: InitializeResult, capabilities: ServerCapabilities & ResolvedTextDocumentSyncCapabilities): void {
+		session.stagedInitializeResult = result;
+		session.stagedCapabilities = capabilities;
+		session.committed = true;
+		session.phase = SessionPhase.Ready;
+		this._initializeResult = result;
+		this._capabilities = capabilities;
+		this._publishedSession = session;
+		this.$state = ClientState.Running;
+		this._sessionChangeEmitter.fire({ oldSession: session.ref, newSession: session.ref, phase: SessionPhase.Ready });
+	}
+
+	/**
+	 * Rolls back any capability state published by the given session. A session
+	 * that never committed has nothing to undo; a stale session can never roll
+	 * back the snapshot of a newer generation.
+	 */
+	private rollbackSessionCapabilities(session: ClientSession | undefined): void {
+		if (session === undefined) {
+			return;
+		}
+		if (this._publishedSession === session) {
+			this._publishedSession = undefined;
+			this._capabilities = undefined;
+			this._initializeResult = undefined;
+		}
+		session.committed = false;
+		session.stagedCapabilities = undefined;
+		session.stagedInitializeResult = undefined;
+		if (session.phase === SessionPhase.Ready || session.phase === SessionPhase.Initializing || session.phase === SessionPhase.Launching) {
+			session.phase = SessionPhase.Failed;
+		}
+	}
+
+	/**
+	 * Associates a platform process handle (e.g. a Node `ChildProcess`) with the
+	 * session currently being launched. Platform subclasses call this right
+	 * after spawning so exit reports can be attributed to the right generation
+	 * even after a restart superseded the session.
+	 */
+	protected bindSessionProcess(process: object): void {
+		const session = this._session;
+		if (session === undefined || process === null || typeof process !== 'object') {
+			return;
+		}
+		session.process = process;
+		this._sessionProcesses.set(process, session);
+	}
+
+	/**
+	 * Records a process exit on the session that owns the process. Safe to call
+	 * from an exit listener of a process belonging to a superseded session.
+	 * Returns the recorded exit information for result classification.
+	 */
+	protected reportSessionProcessExit(process: object, code: number | null, signal: string | null): SessionExitInfo {
+		const exitInfo: SessionExitInfo = { code, signal };
+		const session = this._sessionProcesses.get(process);
+		if (session !== undefined) {
+			session.exitInfo = exitInfo;
+			if (session.phase === SessionPhase.Launching || session.phase === SessionPhase.Initializing) {
+				session.phase = SessionPhase.Failed;
+			}
+		}
+		return exitInfo;
+	}
+
+	/** Resolves a session reference coming from a platform callback. */
+	private resolveSession(ref: SessionRef | undefined): ClientSession | undefined {
+		if (ref === undefined) {
+			return this._session;
+		}
+		return this._sessions.get(ref.generation) ?? (this._session?.generation === ref.generation ? this._session : undefined);
+	}
+
+	private async doInitialize(connection: Connection, initParams: InitializeParams, session: ClientSession): Promise<InitializeResult> {
 		try {
+			session.phase = SessionPhase.Initializing;
 			const result = await connection.initialize(initParams);
 			if (result.capabilities.positionEncoding !== undefined && result.capabilities.positionEncoding !== PositionEncodingKind.UTF16) {
 				throw new Error(`Unsupported position encoding (${result.capabilities.positionEncoding}) received from server ${this.name}`);
 			}
-
-			this._initializeResult = result;
-			this.$state = ClientState.Running;
 
 			let textDocumentSyncOptions: TextDocumentSyncOptions | undefined = undefined;
 			if (Is.number(result.capabilities.textDocumentSync)) {
@@ -1516,7 +1720,12 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 			} else if (result.capabilities.textDocumentSync !== undefined && result.capabilities.textDocumentSync !== null) {
 				textDocumentSyncOptions = result.capabilities.textDocumentSync as TextDocumentSyncOptions;
 			}
-			this._capabilities = Object.assign({}, result.capabilities, { resolvedTextDocumentSync: textDocumentSyncOptions });
+			const capabilities: ServerCapabilities & ResolvedTextDocumentSyncCapabilities = Object.assign({}, result.capabilities, { resolvedTextDocumentSync: textDocumentSyncOptions });
+
+			// Publish only now that this generation's initialize succeeded and
+			// the result is valid. Anything after this point that fails triggers
+			// a full rollback in the catch below.
+			this.commitSessionCapabilities(session, result, capabilities);
 
 			connection.onNotification(PublishDiagnosticsNotification.type, params => this.handleDiagnostics(params));
 			connection.onRequest(RegistrationRequest.type, params => this.handleRegistrationRequest(params));
@@ -1550,17 +1759,27 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 			this.hookFileEvents(connection);
 			this.hookLogLevelChanged(connection);
 			this.hookConfigurationChanged(connection);
-			this.initializeFeatures(connection);
+			this.initializeFeatures(connection, capabilities);
 
 			return result;
 		} catch (error: any) {
+			// The session failed before or during publication: discard any staged
+			// snapshot so a restarted process never inherits this generation's
+			// (or the previous generation's) capability state.
+			this.rollbackSessionCapabilities(session);
+
+			// A retry only makes sense while this session is still the current
+			// generation. If a close/interleave already started a newer session,
+			// settle the stale start with its error instead of submitting again
+			// on a superseded connection.
+			const sessionIsCurrent = this._session === session;
 			// A retry settles the start of the client, so its outcome is returned rather
 			// than run in the background after start() has already rejected.
-			if (this._clientOptions.initializationFailedHandler) {
+			if (sessionIsCurrent && this._clientOptions.initializationFailedHandler) {
 				if (this._clientOptions.initializationFailedHandler(error)) {
-					return this.initialize(connection);
+					return this.initialize(connection, session);
 				}
-			} else if (error instanceof ResponseError && error.data && error.data.retry) {
+			} else if (sessionIsCurrent && error instanceof ResponseError && error.data && error.data.retry) {
 				// The connection can close while the message is shown. The close handling then
 				// already cleaned up or restarted the client, so settle the start without
 				// waiting for the user and ignore the stale answer.
@@ -1571,7 +1790,7 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 					})
 				]);
 				if (item && item.id === 'retry') {
-					return this.initialize(connection);
+					return this.initialize(connection, session);
 				}
 			} else {
 				if (error && error.message) {
@@ -1620,6 +1839,317 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 		}
 	}
 
+	/**
+	 * Restarts the language server as a single, generation-bound operation and
+	 * returns a direct, discriminated result.
+	 *
+	 * Unlike {@link stop} / {@link start} (which preserve the historical
+	 * `Promise<void>` contract and reject on failure), this method never rejects
+	 * for an operational failure: the returned {@link SessionOperationResult}
+	 * tells the caller whether the new session is ready (`ok`), whether the call
+	 * was cancelled, or whether it was coalesced into an in-flight restart
+	 * (`outcome === Duplicate`). Repeated triggers while a restart is running
+	 * join the same operation and never launch a second server process.
+	 *
+	 * The previous session's `shutdown`/`exit` handshake is scoped to its
+	 * generation; capability state is republished only after the new
+	 * `initialize` succeeds and rolled back on failure or crash.
+	 */
+	public restartSession(options: RestartSessionOptions = {}): Promise<SessionOperationResult> {
+		if (this._disposed === 'disposing' || this._disposed === 'disposed') {
+			return Promise.resolve(this.buildSessionResult({
+				ok: false,
+				outcome: SessionOperationOutcome.Failed,
+				duplicate: false,
+				session: this._session?.ref,
+				recoverable: false,
+				failureKind: SessionFailureKind.Disposed,
+				error: new Error(`Client got disposed and can't be restarted.`)
+			}));
+		}
+		const token = options.token;
+		if (token !== undefined && token.isCancellationRequested) {
+			return Promise.resolve(this.buildSessionResult({
+				ok: false,
+				outcome: SessionOperationOutcome.Cancelled,
+				duplicate: false,
+				session: this._session?.ref,
+				previousSession: this._session?.ref,
+				recoverable: true
+			}));
+		}
+		// Coalesce concurrent submissions: only the leader runs the restart.
+		if (this._restartGate !== undefined) {
+			return this.joinRestartGate(this._restartGate, token);
+		}
+		const gate: RestartGate = { promise: this.runRestartSession(options) };
+		this._restartGate = gate;
+		const clearGate = () => {
+			if (this._restartGate === gate) {
+				this._restartGate = undefined;
+			}
+		};
+		gate.promise.then(clearGate, clearGate);
+		return gate.promise;
+	}
+
+	private joinRestartGate(gate: RestartGate, token: CancellationToken | undefined): Promise<SessionOperationResult> {
+		const joined = gate.promise.then((shared) => this.buildDuplicateResult(shared));
+		if (token === undefined) {
+			return joined;
+		}
+		if (token.isCancellationRequested) {
+			return Promise.resolve(this.buildSessionResult({
+				ok: false,
+				outcome: SessionOperationOutcome.Cancelled,
+				duplicate: true,
+				session: this._session?.ref,
+				recoverable: true
+			}));
+		}
+		return new Promise<SessionOperationResult>((resolve) => {
+			let settled = false;
+			const disposable = token.onCancellationRequested(() => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				disposable.dispose();
+				resolve(this.buildSessionResult({
+					ok: false,
+					outcome: SessionOperationOutcome.Cancelled,
+					duplicate: true,
+					session: this._session?.ref,
+					recoverable: true
+				}));
+			});
+			joined.then((result) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				disposable.dispose();
+				resolve(result);
+			}, () => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				disposable.dispose();
+				resolve(this.buildSessionResult({
+					ok: false,
+					outcome: SessionOperationOutcome.Failed,
+					duplicate: true,
+					session: this._session?.ref,
+					recoverable: true,
+					failureKind: SessionFailureKind.ProtocolError,
+					error: new Error(`The shared restart operation failed without a result.`)
+				}));
+			});
+		});
+	}
+
+	private async runRestartSession(options: RestartSessionOptions): Promise<SessionOperationResult> {
+		const token = options.token;
+		const timeout = typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout >= 0
+			? options.timeout
+			: 2000;
+		const previousSession = this._session;
+		const previousRef = previousSession?.ref;
+
+		// Checkpoint 1: cancellation before any destructive teardown leaves the
+		// current session running and fully usable.
+		if (token !== undefined && token.isCancellationRequested) {
+			return this.buildSessionResult({
+				ok: false,
+				outcome: SessionOperationOutcome.Cancelled,
+				duplicate: false,
+				session: previousRef,
+				previousSession: previousRef,
+				recoverable: true
+			});
+		}
+
+		// Tear down the current generation. The legacy stop() coalesces with an
+		// in-flight stop and preserves its historical rejection semantics; the
+		// restart operation classifies and contains any teardown failure.
+		try {
+			if (this._onStart !== undefined && this.$state === ClientState.Starting) {
+				// Wait for an initial start that is still in flight so we stop
+				// the session that actually exists.
+				await this._onStart.catch(() => undefined);
+			}
+			if (this.$state === ClientState.Running) {
+				const sessionToStop = this._session;
+				try {
+					await this.stop(timeout);
+				} catch (error) {
+					// The stop failure is already logged by the shutdown path.
+					// Record the exit/protocol classification for diagnostics;
+					// the new generation is still brought up below.
+					const exit = sessionToStop?.exitInfo;
+					this.error(`Restart: stopping the previous session failed (${classifySessionError(error, exit, 'shutdown')}).`, error, false);
+				}
+				// A stop timeout leaves the connection undisposed; release the
+				// old generation's connection explicitly.
+				if (sessionToStop?.connection !== undefined) {
+					try {
+						sessionToStop.connection.end();
+						sessionToStop.connection.dispose();
+					} catch {
+						// The connection may already be disposed.
+					}
+				}
+			} else if (this.$state === ClientState.StartFailed) {
+				// Normalize a failed start whose cleanup has not fully settled.
+				await this.settleFailedSession(this._session);
+				this._onStart = undefined;
+				this._onStop = undefined;
+				this._connection = undefined;
+			}
+		} catch (error) {
+			this.error(`Restart: tearing down the previous session failed.`, error, false);
+		}
+
+		// Checkpoint 2: cancellation after the previous session was torn down
+		// leaves the client stopped; a subsequent start/restart recovers.
+		if (token !== undefined && token.isCancellationRequested) {
+			return this.buildSessionResult({
+				ok: false,
+				outcome: SessionOperationOutcome.Cancelled,
+				duplicate: false,
+				session: undefined,
+				previousSession: previousRef,
+				recoverable: true
+			});
+		}
+
+		// Launch the new generation through the same start() machinery that
+		// ordinary callers use, so node/browser/custom transports behave
+		// exactly as before.
+		let startError: unknown;
+		try {
+			await this.start();
+		} catch (error) {
+			startError = error;
+		}
+
+		const current = this._session;
+		if (startError === undefined && current !== undefined && current.phase === SessionPhase.Ready && this.$state === ClientState.Running) {
+			return this.buildSessionResult({
+				ok: true,
+				outcome: SessionOperationOutcome.Succeeded,
+				duplicate: false,
+				session: current.ref,
+				previousSession: previousRef,
+				recoverable: true
+			});
+		}
+
+		// The new generation failed. Capture any process exit reported by the
+		// server itself before the best-effort cleanup below terminates a
+		// still-running process (which would otherwise record a SIGKILL). The
+		// close handler may already have retired `_session`, so fall back to
+		// the last launched record.
+		const failedSession = this._lastLaunchedSession ?? current ?? previousSession;
+		const exitAtFailure = failedSession?.exitInfo;
+		const failureKind = classifySessionError(startError, exitAtFailure, 'initialize');
+		// Roll back the failed generation's process/connection so the client is
+		// left in a recoverable state.
+		await this.settleFailedSession(failedSession);
+		return this.buildSessionResult({
+			ok: false,
+			outcome: SessionOperationOutcome.Failed,
+			duplicate: false,
+			session: failedSession?.ref,
+			previousSession: previousRef,
+			recoverable: true,
+			failureKind,
+			error: startError ?? new Error('Restart failed without an error.'),
+			exit: exitAtFailure
+		});
+	}
+
+	/**
+	 * Best-effort, deterministic teardown of a failed session: terminates a
+	 * spawned process via the platform hook, releases the connection, and waits
+	 * briefly for the close/exit signals so exit codes are attributed.
+	 */
+	private async settleFailedSession(session: ClientSession | undefined): Promise<void> {
+		if (session === undefined) {
+			return;
+		}
+		const closed = session.connection?.closed;
+		try {
+			this.terminateSessionProcessHandle(session.process);
+			if (session.connection !== undefined) {
+				try {
+					session.connection.end();
+				} catch {
+					// ignore
+				}
+				session.connection.dispose();
+			}
+			if (closed !== undefined) {
+				await Promise.race([closed, new Promise<void>((resolve) => { RAL().timer.setTimeout(resolve, 1500); })]);
+			}
+		} catch {
+			// Teardown is best effort; the close handler performs the state rollback.
+		}
+	}
+
+	/**
+	 * Platform hook to terminate the process backing a discarded session. The
+	 * common implementation is a no-op for browser workers and custom
+	 * transports; the Node client overrides it to kill the process tree.
+	 */
+	protected terminateSessionProcessHandle(_process: object | undefined): void {
+		// No process handle in the common/browser transport.
+	}
+
+	private buildSessionResult(init: {
+		ok: boolean;
+		outcome: SessionOperationOutcome;
+		duplicate: boolean;
+		session?: SessionRef;
+		previousSession?: SessionRef;
+		recoverable: boolean;
+		failureKind?: SessionFailureKind;
+		error?: unknown;
+		exit?: SessionExitInfo;
+		shared?: SessionOperationResult;
+	}): SessionOperationResult {
+		const result: SessionOperationResult = {
+			ok: init.ok,
+			outcome: init.outcome,
+			duplicate: init.duplicate,
+			session: init.session,
+			previousSession: init.previousSession,
+			state: this.state,
+			recoverable: init.recoverable,
+			...(init.failureKind !== undefined ? { failureKind: init.failureKind } : {}),
+			...(init.error !== undefined ? { error: init.error } : {}),
+			...(init.exit !== undefined ? { exit: init.exit } : {}),
+			...(init.shared !== undefined ? { shared: init.shared } : {})
+		};
+		return result;
+	}
+
+	private buildDuplicateResult(shared: SessionOperationResult): SessionOperationResult {
+		return this.buildSessionResult({
+			ok: shared.ok,
+			outcome: SessionOperationOutcome.Duplicate,
+			duplicate: true,
+			session: shared.session,
+			previousSession: shared.previousSession,
+			recoverable: shared.recoverable,
+			failureKind: shared.failureKind,
+			error: shared.error,
+			exit: shared.exit,
+			shared
+		});
+	}
+
 	protected async shutdown(mode: ShutdownMode, timeout: number = 2000): Promise<void> {
 		// If the client is stopped or in its initial state return.
 		if (this.$state === ClientState.Stopped || this.$state === ClientState.Initial) {
@@ -1643,16 +2173,27 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 			throw new Error(`Client is not running and can't be stopped. It's current state is: ${this.$state}`);
 		}
 
+		// The handshake is scoped to the current session generation. Capture the
+		// session and its connection so a late close/exit of this generation can
+		// never be attributed to a restarted process.
+		const session = this._session;
+		if (session !== undefined) {
+			session.phase = SessionPhase.Stopping;
+		}
+		// Retire the published snapshot of the session being stopped; the next
+		// generation publishes its own capabilities only after initialize.
 		this._initializeResult = undefined;
+		this._capabilities = undefined;
+		this._publishedSession = undefined;
 		this.$state = ClientState.Stopping;
 		this.cleanUp(mode);
 
 		const tp = new Promise<undefined>(c => { RAL().timer.setTimeout(c, timeout); });
-		const shutdown = (async (connection) => {
-			await connection.shutdown();
-			await connection.exit();
-			return connection;
-		})(connection);
+		const shutdown = (async (sessionConnection: Connection) => {
+			await sessionConnection.shutdown();
+			await sessionConnection.exit();
+			return sessionConnection;
+		})(session?.connection ?? connection);
 
 		// Use try / finally instead of Promise.prototype.finally since the
 		// global Promise might not provide it (see #1653).
@@ -1680,6 +2221,13 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 				this._onStop = undefined;
 				this._connection = undefined;
 				this._ignoredRegistrations.clear();
+				if (session !== undefined) {
+					session.phase = SessionPhase.Stopped;
+					if (this._session === session) {
+						this._session = undefined;
+						this._sessionChangeEmitter.fire({ oldSession: session.ref, newSession: undefined, phase: SessionPhase.Stopped });
+					}
+				}
 			}
 		})();
 	}
@@ -1860,47 +2408,71 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 		return connection;
 	}
 
-	private async createConnection(): Promise<Connection> {
+	private async createConnection(session: ClientSession): Promise<Connection> {
 		const errorHandler = (error: Error, message: Message | undefined, count: number | undefined) => {
-			this.handleConnectionError(error, message, count).catch((error) => this.error(`Handling connection error failed`, error));
+			this.handleConnectionError(session, error, message, count).catch((error) => this.error(`Handling connection error failed`, error));
 		};
 
 		const closeHandler = () => {
-			this.handleConnectionClosed().catch((error) => this.error(`Handling connection close failed`, error));
+			this.handleConnectionClosed(session.ref).catch((error) => this.error(`Handling connection close failed`, error));
 		};
 
 		const transports = await this.createMessageTransports(this._clientOptions.stdioEncoding || 'utf8');
-		this._connection = createConnection(transports.reader, transports.writer, errorHandler, closeHandler, this, this._clientOptions.connectionOptions);
-		return this._connection;
+		const connection = createConnection(transports.reader, transports.writer, errorHandler, closeHandler, this, this._clientOptions.connectionOptions);
+		session.connection = connection;
+		this._connection = connection;
+		return connection;
 	}
 
-	protected async handleConnectionClosed(): Promise<void> {
+	protected async handleConnectionClosed(sessionRef?: SessionRef): Promise<void> {
+		const session = this.resolveSession(sessionRef);
 		// Check whether this is a normal shutdown in progress or the client stopped normally.
-		if (this.$state === ClientState.Stopped) {
+		if (this.$state === ClientState.Stopped && (session === undefined || session === this._session)) {
 			return;
 		}
 		try {
-			if (this._connection !== undefined) {
+			// Dispose the connection that actually closed. Never dispose the
+			// client-wide current connection here: a stale close from a previous
+			// generation must not tear down a restarted session's connection.
+			if (session?.connection !== undefined) {
+				session.connection.dispose();
+			} else if (this._connection !== undefined) {
 				this._connection.dispose();
 			}
 		} catch (error) {
 			// Disposing a connection could fail if error cases.
 		}
+		// A close event from a superseded generation is irrelevant to the
+		// current client state. The stale connection/process was disposed above
+		// and its pending requests settle through their own rejection paths.
+		if (session !== undefined && session !== this._session) {
+			session.phase = SessionPhase.Closed;
+			return;
+		}
 		let handlerResult: CloseHandlerResult = { action: CloseAction.DoNotRestart };
-		if (this.$state !== ClientState.Stopping) {
+		const closingDuringStop = this.$state === ClientState.Stopping;
+		if (!closingDuringStop) {
 			try {
 				handlerResult = await this._clientOptions.errorHandler!.closed();
 			} catch (error) {
 				// Ignore errors coming from the error handler.
 			}
+			// The error handler (or another caller) may have started a new
+			// generation while the handler was running. The close then belongs
+			// to a superseded session and must not drive the new state machine.
+			if (session !== undefined && session !== this._session) {
+				session.phase = SessionPhase.Closed;
+				return;
+			}
 		}
 		this._connection = undefined;
 		// `Stopping` counts as handled. The application asked for the close via `stop()`,
 		// and `closed()` was skipped above so the handler had no chance to set `handled`.
-		const handled = this.$state === ClientState.Stopping || handlerResult.handled === true;
+		const handled = closingDuringStop || handlerResult.handled === true;
 		if (handlerResult.action === CloseAction.DoNotRestart) {
 			this.error(handlerResult.message ?? 'Connection to server got closed. Server will not be restarted.', undefined, handled ? false : 'force');
 			this.cleanUp(ShutdownMode.Stop);
+			this.rollbackSessionCapabilities(session);
 			if (this.$state === ClientState.Starting) {
 				this.$state = ClientState.StartFailed;
 			} else {
@@ -1908,17 +2480,37 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 			}
 			this._onStop = Promise.resolve();
 			this._onStart = undefined;
+			if (session !== undefined) {
+				session.phase = SessionPhase.Closed;
+				// A close observed outside an application-initiated stop retires
+				// the generation. During `Stopping` the in-flight shutdown owns
+				// the final session transition and event.
+				if (!closingDuringStop && this._session === session) {
+					this._session = undefined;
+					this._sessionChangeEmitter.fire({ oldSession: session.ref, newSession: undefined, phase: SessionPhase.Closed });
+				}
+			}
 		} else if (handlerResult.action === CloseAction.Restart) {
 			this.info(handlerResult.message ?? 'Connection to server got closed. Server will restart.', undefined, !handlerResult.handled);
 			this.cleanUp(ShutdownMode.Restart);
+			this.rollbackSessionCapabilities(session);
+			if (session !== undefined) {
+				session.phase = SessionPhase.Closed;
+			}
 			this.$state = ClientState.Initial;
 			this._onStop = Promise.resolve();
 			this._onStart = undefined;
+			// beginSession() inside start() replaces the current generation and
+			// fires the session change with the old generation as oldSession.
 			this.start().catch((error) => this.error(`Restarting server failed`, error, 'force'));
 		}
 	}
 
-	private async handleConnectionError(error: Error, message: Message | undefined, count: number | undefined): Promise<void> {
+	private async handleConnectionError(session: ClientSession, error: Error, message: Message | undefined, count: number | undefined): Promise<void> {
+		// Errors from a superseded connection must not stop the current session.
+		if (session !== this._session) {
+			return;
+		}
 		const handlerResult: ErrorHandlerResult = await this._clientOptions.errorHandler!.error(error, message, count);
 		if (handlerResult.action === ErrorAction.Shutdown) {
 			this.error(handlerResult.message ?? `Client ${this._name}: connection to server is erroring.\n${error.message}\nShutting down server.`, undefined, handlerResult.handled === true ? false : 'force');
@@ -2189,15 +2781,15 @@ export abstract class BaseLanguageClient implements FeatureClient<Middleware, La
 		return result;
 	}
 
-	private initializeFeatures(_connection: Connection): void {
+	private initializeFeatures(_connection: Connection, capabilities: ServerCapabilities & ResolvedTextDocumentSyncCapabilities): void {
 		const documentSelector = this._clientOptions.documentSelector;
 		for (const feature of this._features) {
 			if (Is.func(feature.preInitialize)) {
-				feature.preInitialize(this._capabilities, documentSelector);
+				feature.preInitialize(capabilities, documentSelector);
 			}
 		}
 		for (const feature of this._features) {
-			feature.initialize(this._capabilities, documentSelector);
+			feature.initialize(capabilities, documentSelector);
 		}
 	}
 

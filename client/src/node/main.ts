@@ -13,7 +13,7 @@ import * as readline from 'readline';
 import { workspace as Workspace, Disposable, version as VSCodeVersion, type LogOutputChannel } from 'vscode';
 
 import * as Is from '../common/utils/is';
-import { BaseLanguageClient, LanguageClientOptions as BaseLanguageClientOptions, MessageTransports, ShutdownMode } from '../common/client';
+import { BaseLanguageClient, LanguageClientOptions as BaseLanguageClientOptions, MessageTransports, ShutdownMode, type SessionRef } from '../common/client';
 
 import { terminate } from './processes';
 import { StreamMessageReader, StreamMessageWriter, IPCMessageReader, IPCMessageWriter, createClientPipeTransport, generateRandomPipeName, createClientSocketTransport, InitializeParams, MessageReader, MessageWriter} from 'vscode-languageserver-protocol/node';
@@ -250,16 +250,43 @@ export class LanguageClient extends BaseLanguageClient {
 	}
 
 	protected shutdown(mode: ShutdownMode, timeout: number = 2000): Promise<void> {
+		// Capture the process owned by this shutdown call. A restart interleaving
+		// may already have assigned a new server process to `_serverProcess` by
+		// the time the stop promise settles; the cleanup must only reap the
+		// process this shutdown was waiting for.
+		const processToStop = this._serverProcess;
+		const detachedAtStop = this._isDetached;
 		return super.shutdown(mode, timeout).finally(() => {
-			if (this._serverProcess) {
-				const toCheck = this._serverProcess;
-				this._serverProcess = undefined;
-				if (this._isDetached === undefined || !this._isDetached) {
-					this.checkProcessDied(toCheck);
+			if (processToStop !== undefined) {
+				if (this._serverProcess === processToStop) {
+					this._serverProcess = undefined;
+				}
+				if (detachedAtStop === undefined || !detachedAtStop) {
+					this.checkProcessDied(processToStop);
 				}
 				this._isDetached = undefined;
 			}
 		});
+	}
+
+	/**
+	 * Terminates a server process discarded by a failed session restart. The
+	 * base hook is a no-op for transports without a process; here we kill the
+	 * whole child process tree (same helper used by the stop reaper).
+	 */
+	protected terminateSessionProcessHandle(process: object | undefined): void {
+		if (process === undefined) {
+			return;
+		}
+		const child = process as ChildProcess;
+		if (child.pid === undefined) {
+			return;
+		}
+		try {
+			terminate(child as ChildProcess & { pid: number });
+		} catch {
+			// The process may already have exited.
+		}
 	}
 
 	private checkProcessDied(childProcess: ChildProcess | undefined): void {
@@ -279,9 +306,14 @@ export class LanguageClient extends BaseLanguageClient {
 		}, 2000);
 	}
 
-	protected handleConnectionClosed(): Promise<void> {
-		this._serverProcess = undefined;
-		return super.handleConnectionClosed();
+	protected handleConnectionClosed(session?: SessionRef): Promise<void> {
+		// Only clear the tracked process when the closing generation is the
+		// current one. A stale close from a previous session must not drop the
+		// handle of a restarted process.
+		if (session === undefined || this.session?.generation === session.generation) {
+			this._serverProcess = undefined;
+		}
+		return super.handleConnectionClosed(session);
 	}
 
 	protected fillInitializeParams(params: InitializeParams): void {
@@ -349,6 +381,10 @@ export class LanguageClient extends BaseLanguageClient {
 						cp = result;
 						this._isDetached = false;
 					}
+					this.bindSessionProcess(cp);
+					cp.on('exit', (code, signal) => {
+						this.reportSessionProcessExit(cp, code, signal);
+					});
 					pipeStderr(cp.stderr!, this.outputChannel);
 					return { reader: new StreamMessageReader(cp.stdout!), writer: new StreamMessageWriter(cp.stdin!) };
 				}
@@ -550,14 +586,26 @@ export class LanguageClient extends BaseLanguageClient {
 			return await startServer(await this._getServerWorkingDir(json.options));
 		} finally {
 			if (this._serverProcess !== undefined) {
-				this._serverProcess.on('exit', (code, signal) => {
-					if (code === 0) {
-						this.info('Server process exited successfully', undefined, false);
-					} else if (code !== null) {
-						this.error(`Server process exited with code ${code}.`, undefined, false);
-					}
-					if (signal !== null) {
-						this.error(`Server process exited with signal ${signal}.`, undefined, false);
+				const serverProcess = this._serverProcess;
+				// Attribute the process to the session generation being launched
+				// so exit codes stay correlated even across a restart interleaving.
+				this.bindSessionProcess(serverProcess);
+				serverProcess.on('exit', (code, signal) => {
+					// Exit reporting and logging must never throw into the
+					// process event loop: the output channel may already have
+					// been disposed during stop/test cleanup.
+					try {
+						this.reportSessionProcessExit(serverProcess, code, signal);
+						if (code === 0) {
+							this.info('Server process exited successfully', undefined, false);
+						} else if (code !== null) {
+							this.error(`Server process exited with code ${code}.`, undefined, false);
+						}
+						if (signal !== null) {
+							this.error(`Server process exited with signal ${signal}.`, undefined, false);
+						}
+					} catch {
+						// Swallow logging/reporting failures during teardown.
 					}
 				});
 			}
