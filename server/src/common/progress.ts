@@ -67,10 +67,19 @@ export interface WindowProgress {
 
 class WorkDoneProgressReporterImpl implements WorkDoneProgressReporter {
 
+	// Terminal guard: a progress sequence is begin -> report* -> end. Once end
+	// has been sent, duplicate done() calls and any stray begin/report must not
+	// emit additional notifications, so an out-of-order or duplicated terminal
+	// event can never put the receiver into a half-updated state.
+	private _finished: boolean = false;
+
 	constructor(private _connection: ProgressContext, protected readonly _token: ProgressToken) {
 	}
 
 	public begin(title: string, percentage?: number, message?: string, cancellable?: boolean): void {
+		if (this._finished) {
+			return;
+		}
 		const param: WorkDoneProgressBegin = {
 			kind: 'begin',
 			title,
@@ -86,6 +95,9 @@ class WorkDoneProgressReporterImpl implements WorkDoneProgressReporter {
 	}
 
 	report(arg0: number | string, arg1?: string): void {
+		if (this._finished) {
+			return;
+		}
 		const param: WorkDoneProgressReport = {
 			kind: 'report'
 		};
@@ -103,6 +115,10 @@ class WorkDoneProgressReporterImpl implements WorkDoneProgressReporter {
 	}
 
 	done(): void {
+		if (this._finished) {
+			return;
+		}
+		this._finished = true;
 		ProgressReporter.sendProgress(this._connection, WorkDoneProgress.type, this._token, { kind: 'end' } );
 	}
 
@@ -118,6 +134,7 @@ class WorkDoneProgressServerReporterImpl extends WorkDoneProgressReporterImpl im
 	public static Instances: Map<string | number, WorkDoneProgressServerReporterImpl> = new Map();
 
 	private _source: CancellationTokenSource;
+	private _terminated: boolean = false;
 
 	constructor(connection: ProgressContext, token: ProgressToken) {
 		super(connection, token);
@@ -130,6 +147,12 @@ class WorkDoneProgressServerReporterImpl extends WorkDoneProgressReporterImpl im
 	}
 
 	done(): void {
+		// Ensure the registry entry and the cancellation source are released once
+		// even if callers (or a duplicated terminal path) invoke done() repeatedly.
+		if (this._terminated) {
+			return;
+		}
+		this._terminated = true;
 		WorkDoneProgressServerReporterImpl.Instances.delete(this._token);
 		this._source.dispose();
 		super.done();
