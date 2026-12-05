@@ -588,6 +588,49 @@ interface ResponsePromise {
 	reject: (error: any) => void;
 }
 
+/**
+ * The unique terminal outcome of an inbound request invocation. A request
+ * id can only settle once; the first terminal transition wins and every
+ * later settlement attempt is treated as late and only logged.
+ */
+type RequestTerminalOutcome = 'response' | 'canceled' | 'closed' | 'disposed' | 'rejected';
+
+/**
+ * Per-id lifecycle state for an inbound request. It gives every request id
+ * a single terminal state and a cancellation generation that advances on
+ * each `$/cancelRequest` notification, so duplicate or late cancellations
+ * and late handler responses can be detected without leaving stale state.
+ */
+interface RequestLifecycle {
+	/**
+	 * The JSON-RPC request id this lifecycle belongs to.
+	 */
+	id: CancellationId;
+	/**
+	 * Monotonic generation counting the cancellation notifications observed
+	 * for this id. Duplicate cancellations advance it but never re-trigger a
+	 * settled request.
+	 */
+	cancellationGeneration: number;
+	/**
+	 * The cancellation source handed to the handler for the current
+	 * invocation, or undefined before dispatch and after release.
+	 */
+	source: AbstractCancellationTokenSource | undefined;
+	/**
+	 * Whether the request has reached its unique terminal state.
+	 */
+	settled: boolean;
+	/**
+	 * The outcome that won the terminal race.
+	 */
+	terminalOutcome: RequestTerminalOutcome | undefined;
+	/**
+	 * Whether a cancellation was observed before the request settled.
+	 */
+	canceled: boolean;
+}
+
 enum ConnectionState {
 	New = 1,
 	Listening = 2,
@@ -624,7 +667,13 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 	let messageQueue: MessageQueue = new LinkedMap<string, Message>();
 	let responsePromises: Map<string | number, ResponsePromise> = new Map();
 	let knownCanceledRequests: Set<string | number> = new Set();
-	let requestTokens: Map<string | number, AbstractCancellationTokenSource> = new Map();
+	/**
+	 * Active inbound request lifecycles keyed by request id. A record is
+	 * created when a request is dispatched and released by the handler's
+	 * finally block; close and dispose terminate all remaining records and
+	 * release their cancellation tokens.
+	 */
+	let requestLifecycles: Map<CancellationId, RequestLifecycle> = new Map();
 
 	let trace: Trace = Trace.Off;
 	let traceFormat: TraceFormat = TraceFormat.Text;
@@ -655,9 +704,62 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 		return state === ConnectionState.Disposed;
 	}
 
+	function createRequestLifecycle(id: CancellationId): RequestLifecycle {
+		return {
+			id,
+			cancellationGeneration: 0,
+			source: undefined,
+			settled: false,
+			terminalOutcome: undefined,
+			canceled: false
+		};
+	}
+
+	/**
+	 * Performs the unique terminal transition of a request lifecycle. Returns
+	 * true when this call won the race, false when the request already
+	 * reached its terminal state.
+	 */
+	function settleRequestLifecycle(lifecycle: RequestLifecycle, outcome: RequestTerminalOutcome): boolean {
+		if (lifecycle.settled) {
+			return false;
+		}
+		lifecycle.settled = true;
+		lifecycle.terminalOutcome = outcome;
+		return true;
+	}
+
+	/**
+	 * Terminates all active request lifecycles when the connection closes or
+	 * gets disposed. Each unsettled request is marked terminal and its
+	 * handler cancellation source is cancelled and released, so cooperative
+	 * handlers stop and a result produced later is treated as late.
+	 */
+	function terminateRequestLifecycles(outcome: RequestTerminalOutcome): void {
+		for (const lifecycle of requestLifecycles.values()) {
+			if (!settleRequestLifecycle(lifecycle, outcome)) {
+				continue;
+			}
+			const source = lifecycle.source;
+			lifecycle.source = undefined;
+			if (source === undefined) {
+				continue;
+			}
+			try {
+				source.cancel();
+			} catch (error: any) {
+				logger.error(`Cancelling request ${String(lifecycle.id)} after the connection ${outcome} failed: ${error && Is.string(error.message) ? error.message : String(error)}`);
+			}
+		}
+	}
+
 	function closeHandler(): void {
 		if (state === ConnectionState.New || state === ConnectionState.Listening) {
 			state = ConnectionState.Closed;
+			// The transport is gone: terminate every in-flight request so its
+			// handler token is released and any response the handler produces
+			// afterwards is dropped instead of being written.
+			terminateRequestLifecycles('closed');
 			closeEmitter.fire(undefined);
 		}
 		// If the connection is disposed don't sent close events.
@@ -787,24 +889,48 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 					const response = (strategy && strategy.cancelUndispatched) ? strategy.cancelUndispatched(toCancel, cancelUndispatched) : cancelUndispatched(toCancel);
 					if (response && (response.error !== undefined || response.result !== undefined)) {
 						messageQueue.delete(key);
-						requestTokens.delete(cancelId);
+						const canceledLifecycle = requestLifecycles.get(cancelId);
+						if (canceledLifecycle !== undefined) {
+							settleRequestLifecycle(canceledLifecycle, 'canceled');
+							canceledLifecycle.source = undefined;
+							requestLifecycles.delete(cancelId);
+						}
 						response.id = toCancel.id;
 						traceSendingResponse(response, message.method, Date.now());
 						messageWriter.write(response).catch(() => logger.error(`Sending response for canceled message failed.`));
 						return;
 					}
 				}
-				const cancellationToken = requestTokens.get(cancelId);
-				// The request is already running. Cancel the token
-				if (cancellationToken !== undefined) {
-					cancellationToken.cancel();
+				const lifecycle = requestLifecycles.get(cancelId);
+				if (lifecycle !== undefined) {
+					// Every cancellation notification advances the cancellation
+					// generation. Duplicate notifications are idempotent: the
+					// source cancel is idempotent and a settled request can
+					// never send another response.
+					lifecycle.cancellationGeneration++;
+					if (lifecycle.settled) {
+						logger.warn(`Ignoring late or duplicate cancellation for request id ${String(cancelId)}: the request already reached its terminal state '${lifecycle.terminalOutcome}'.`);
+						traceReceivedNotification(message);
+						return;
+					}
+					// The cancellation is the unique terminal decision for this
+					// request's response window: cancel the token and mark the
+					// lifecycle settled so a handler result arriving later is
+					// only logged and never written.
+					lifecycle.canceled = true;
+					settleRequestLifecycle(lifecycle, 'canceled');
+					const source = lifecycle.source;
+					lifecycle.source = undefined;
+					if (source !== undefined) {
+						source.cancel();
+					}
 					traceReceivedNotification(message);
 					return;
-				} else {
-					// Remember the cancel but still queue the message to
-					// clean up state in process message.
-					knownCanceledRequests.add(cancelId);
 				}
+				// The request is not tracked as running yet (it is still queued
+				// or its lifecycle was released). Remember the cancel but still
+				// queue the message to clean up state in process message.
+				knownCanceledRequests.add(cancelId);
 			}
 			addMessageToQueue(messageQueue, message);
 		} finally {
@@ -819,6 +945,40 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 			return Promise.resolve();
 		}
 
+		const requestId = requestMessage.id;
+		const lifecycle: RequestLifecycle | undefined = requestId !== null
+			? (requestLifecycles.get(requestId) ?? createRequestLifecycle(requestId))
+			: undefined;
+		if (lifecycle !== undefined && !requestLifecycles.has(lifecycle.id)) {
+			requestLifecycles.set(lifecycle.id, lifecycle);
+		}
+
+		/**
+		 * Sends a response through the unique terminal-state gate. A request
+		 * that was cancelled or whose connection closed already reached its
+		 * terminal state: the handler result is late and is only logged. The
+		 * response terminal state is committed before the write is queued so
+		 * a cancel/close racing the writer semaphore cannot overtake it.
+		 */
+		async function deliverResponse(message: ResponseMessage, method: string, startTime: number): Promise<void> {
+			if (lifecycle !== undefined && lifecycle.settled) {
+				logger.warn(`Dropping late response for request '${method}' (id: ${String(requestId)}): the request already reached its terminal state '${lifecycle.terminalOutcome}'. The response was recorded and not sent.`);
+				return;
+			}
+			if (isClosed() || isDisposed()) {
+				if (lifecycle !== undefined) {
+					settleRequestLifecycle(lifecycle, isDisposed() ? 'disposed' : 'closed');
+				}
+				logger.warn(`Dropping response for request '${method}' (id: ${String(requestId)}): the connection is ${isDisposed() ? 'disposed' : 'closed'}. The response was recorded and not sent.`);
+				return;
+			}
+			if (lifecycle !== undefined) {
+				settleRequestLifecycle(lifecycle, 'response');
+			}
+			traceSendingResponse(message, method, startTime);
+			await messageWriter.write(message);
+		}
+
 		function reply(resultOrError: any | ResponseError<any>, method: string, startTime: number): Promise<void> {
 			const message: ResponseMessage = {
 				jsonrpc: version,
@@ -829,8 +989,7 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 			} else {
 				message.result = resultOrError === undefined ? null : resultOrError;
 			}
-			traceSendingResponse(message, method, startTime);
-			return messageWriter.write(message);
+			return deliverResponse(message, method, startTime);
 		}
 		function replyError(error: ResponseError<any>, method: string, startTime: number): Promise<void> {
 			const message: ResponseMessage = {
@@ -838,69 +997,106 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 				id: requestMessage.id,
 				error: error.toJson()
 			};
-			traceSendingResponse(message, method, startTime);
-			return messageWriter.write(message);
+			return deliverResponse(message, method, startTime);
 		}
-		traceReceivedRequest(requestMessage);
 
-		const element = requestHandlers.get(requestMessage.method);
-		let type: MessageSignature | undefined;
-		let requestHandler: GenericRequestHandler<any, any> | undefined;
-		if (element) {
-			type = element.type;
-			requestHandler = element.handler;
-		}
-		const startTime = Date.now();
-		if (requestHandler || starRequestHandler) {
-			const tokenKey = requestMessage.id ?? String(Date.now()); //
-			const cancellationSource = IdCancellationReceiverStrategy.is(cancellationStrategy.receiver)
-				? cancellationStrategy.receiver.createCancellationTokenSource(tokenKey)
-				: cancellationStrategy.receiver.createCancellationTokenSource(requestMessage);
+		try {
+			// A request dispatched after the connection closed is rejected
+			// without invoking the handler. The rejection uses an existing
+			// JSON-RPC error code and the write is best effort since the
+			// transport may already be gone.
+			if (isClosed()) {
+				if (lifecycle !== undefined) {
+					settleRequestLifecycle(lifecycle, 'rejected');
+				}
+				const rejection = new ResponseError<void>(ErrorCodes.ConnectionInactive, `Connection is closed. Request ${requestMessage.method} (id: ${String(requestId)}) was rejected.`);
+				const rejectionMessage: ResponseMessage = {
+					jsonrpc: version,
+					id: requestMessage.id,
+					error: rejection.toJson()
+				};
+				traceSendingResponse(rejectionMessage, requestMessage.method, Date.now());
+				try {
+					await messageWriter.write(rejectionMessage);
+				} catch (error: any) {
+					logger.error(`Failed to send rejection for request '${requestMessage.method}' (id: ${String(requestId)}) after the connection closed: ${error && Is.string(error.message) ? error.message : String(error)}`);
+				}
+				return;
+			}
 
-			if (requestMessage.id !== null && knownCanceledRequests.has(requestMessage.id)) {
-				cancellationSource.cancel();
+			traceReceivedRequest(requestMessage);
+
+			const element = requestHandlers.get(requestMessage.method);
+			let type: MessageSignature | undefined;
+			let requestHandler: GenericRequestHandler<any, any> | undefined;
+			if (element) {
+				type = element.type;
+				requestHandler = element.handler;
 			}
-			if (requestMessage.id !== null) {
-				requestTokens.set(tokenKey, cancellationSource);
-			}
-			try {
-				let handlerResult: any;
-				if (requestHandler) {
-					if (requestMessage.params === undefined) {
-						if (type !== undefined && type.numberOfParams !== 0) {
-							return replyError(new ResponseError<void>(ErrorCodes.InvalidParams, `Request ${requestMessage.method} defines ${type.numberOfParams} params but received none.`), requestMessage.method, startTime);
-						}
-						handlerResult = requestHandler(cancellationSource.token);
-					} else if (Array.isArray(requestMessage.params)) {
-						if (type !== undefined && type.parameterStructures === ParameterStructures.byName) {
-							return replyError(new ResponseError<void>(ErrorCodes.InvalidParams, `Request ${requestMessage.method} defines parameters by name but received parameters by position`), requestMessage.method, startTime);
-						}
-						handlerResult = requestHandler(...requestMessage.params, cancellationSource.token);
-					} else {
-						if (type !== undefined && type.parameterStructures === ParameterStructures.byPosition) {
-							return replyError(new ResponseError<void>(ErrorCodes.InvalidParams, `Request ${requestMessage.method} defines parameters by position but received parameters by name`), requestMessage.method, startTime);
-						}
-						handlerResult = requestHandler(requestMessage.params, cancellationSource.token);
+			const startTime = Date.now();
+			if (requestHandler || starRequestHandler) {
+				const tokenKey = requestMessage.id ?? String(Date.now()); //
+				const cancellationSource = IdCancellationReceiverStrategy.is(cancellationStrategy.receiver)
+					? cancellationStrategy.receiver.createCancellationTokenSource(tokenKey)
+					: cancellationStrategy.receiver.createCancellationTokenSource(requestMessage);
+
+				if (requestMessage.id !== null && knownCanceledRequests.has(requestMessage.id)) {
+					cancellationSource.cancel();
+					if (lifecycle !== undefined) {
+						lifecycle.canceled = true;
+						lifecycle.cancellationGeneration++;
+						settleRequestLifecycle(lifecycle, 'canceled');
 					}
-				} else if (starRequestHandler) {
-					handlerResult = starRequestHandler(requestMessage.method, requestMessage.params, cancellationSource.token);
 				}
+				if (lifecycle !== undefined) {
+					lifecycle.source = cancellationSource;
+				}
+				try {
+					let handlerResult: any;
+					if (requestHandler) {
+						if (requestMessage.params === undefined) {
+							if (type !== undefined && type.numberOfParams !== 0) {
+								return replyError(new ResponseError<void>(ErrorCodes.InvalidParams, `Request ${requestMessage.method} defines ${type.numberOfParams} params but received none.`), requestMessage.method, startTime);
+							}
+							handlerResult = requestHandler(cancellationSource.token);
+						} else if (Array.isArray(requestMessage.params)) {
+							if (type !== undefined && type.parameterStructures === ParameterStructures.byName) {
+								return replyError(new ResponseError<void>(ErrorCodes.InvalidParams, `Request ${requestMessage.method} defines parameters by name but received parameters by position`), requestMessage.method, startTime);
+							}
+							handlerResult = requestHandler(...requestMessage.params, cancellationSource.token);
+						} else {
+							if (type !== undefined && type.parameterStructures === ParameterStructures.byPosition) {
+								return replyError(new ResponseError<void>(ErrorCodes.InvalidParams, `Request ${requestMessage.method} defines parameters by position but received parameters by name`), requestMessage.method, startTime);
+							}
+							handlerResult = requestHandler(requestMessage.params, cancellationSource.token);
+						}
+					} else if (starRequestHandler) {
+						handlerResult = starRequestHandler(requestMessage.method, requestMessage.params, cancellationSource.token);
+					}
 
-				const resultOrError = await handlerResult;
-				await reply(resultOrError, requestMessage.method, startTime);
-			} catch (error: any) {
-				if (error instanceof ResponseError) {
-					await reply(<ResponseError<any>>error, requestMessage.method, startTime);
-				} else if (error && Is.string(error.message)) {
-					await replyError(new ResponseError<void>(ErrorCodes.InternalError, `Request ${requestMessage.method} failed with message: ${error.message}`), requestMessage.method, startTime);
-				} else {
-					await replyError(new ResponseError<void>(ErrorCodes.InternalError, `Request ${requestMessage.method} failed unexpectedly without providing any details.`), requestMessage.method, startTime);
+					const resultOrError = await handlerResult;
+					await reply(resultOrError, requestMessage.method, startTime);
+				} catch (error: any) {
+					if (error instanceof ResponseError) {
+						await reply(<ResponseError<any>>error, requestMessage.method, startTime);
+					} else if (error && Is.string(error.message)) {
+						await replyError(new ResponseError<void>(ErrorCodes.InternalError, `Request ${requestMessage.method} failed with message: ${error.message}`), requestMessage.method, startTime);
+					} else {
+						await replyError(new ResponseError<void>(ErrorCodes.InternalError, `Request ${requestMessage.method} failed unexpectedly without providing any details.`), requestMessage.method, startTime);
+					}
 				}
-			} finally {
-				requestTokens.delete(tokenKey);
+			} else {
+				await replyError(new ResponseError<void>(ErrorCodes.MethodNotFound, `Unhandled method ${requestMessage.method}`), requestMessage.method, startTime);
 			}
-		} else {
-			await replyError(new ResponseError<void>(ErrorCodes.MethodNotFound, `Unhandled method ${requestMessage.method}`), requestMessage.method, startTime);
+		} finally {
+			// Release the per-id lifecycle and its token reference. A record
+			// replaced by a newer invocation with the same id is left alone.
+			if (lifecycle !== undefined) {
+				lifecycle.source = undefined;
+				if (requestLifecycles.get(lifecycle.id) === lifecycle) {
+					requestLifecycles.delete(lifecycle.id);
+				}
+			}
 		}
 	}
 
@@ -1419,14 +1615,29 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 			}
 
 			const id = sequenceNumber++;
-			let disposable: Disposable;
+			let disposable: Disposable | undefined;
 			let tokenWasCancelled = false;
+			// Unique terminal state for this outgoing request: once the
+			// response (or a write failure) settles the promise, no
+			// cancellation notification may be sent for the id anymore.
+			let requestSettled = false;
+			// Cancellation is sent at most once per request id, even if a
+			// custom token signals repeatedly or the pre-cancelled and event
+			// paths race.
+			let cancellationSent = false;
+			const sendRequestCancellation = (): void => {
+				if (requestSettled || cancellationSent) {
+					return;
+				}
+				cancellationSent = true;
+				sendCancellation(connection, id);
+			};
 			if (token !== undefined) {
 				if (token.isCancellationRequested) {
 					tokenWasCancelled = true;
 				} else {
 					disposable = token.onCancellationRequested(() => {
-						sendCancellation(connection, id);
+						sendRequestCancellation();
 					});
 				}
 			}
@@ -1446,12 +1657,14 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 			// eslint-disable-next-line no-async-promise-executor
 			return new Promise<R | ResponseError<E>>(async (resolve, reject) => {
 				const resolveWithCleanup = (r: any) => {
+					requestSettled = true;
 					resolve(r);
 					cancellationStrategy.sender.cleanup(id);
 					disposable?.dispose();
 
 				};
 				const rejectWithCleanup = (r: any) => {
+					requestSettled = true;
 					reject(r);
 					cancellationStrategy.sender.cleanup(id);
 					disposable?.dispose();
@@ -1461,7 +1674,7 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 					responsePromises.set(id, responsePromise);
 					await messageWriter.write(requestMessage);
 					if (tokenWasCancelled) {
-						sendCancellation(connection, id);
+						sendRequestCancellation();
 					}
 				} catch (error: any) {
 					// Writing the message failed. So we need to delete it from the response promises and
@@ -1551,7 +1764,12 @@ export function createMessageConnection(messageReader: MessageReader, messageWri
 				promise.reject(error);
 			}
 			responsePromises = new Map();
-			requestTokens = new Map();
+			// Terminate and release every inbound request lifecycle and its
+			// handler token. In-flight handler continuations hold their own
+			// lifecycle reference and will drop any late response via the
+			// terminal-state gate.
+			terminateRequestLifecycles('disposed');
+			requestLifecycles = new Map();
 			knownCanceledRequests = new Set();
 			messageQueue = new LinkedMap<string, Message>();
 			// Test for backwards compatibility
